@@ -57,9 +57,11 @@ That's the entire CI for an app. Two `paths:` blocks (one per `pull_request` / `
 | Trigger | What happens |
 |---|---|
 | `pull_request` | docker build (validates Dockerfile + compile). NO push to ECR. |
-| `push` to `main` | docker build + push two tags to ECR: `<8-char-sha>` + `latest` |
+| `push` to `main` | docker build + push two tags to ECR: `<image_name>-<8-char-sha>` + `<image_name>-latest` |
 
-Image lands at: `<account>.dkr.ecr.us-east-1.amazonaws.com/sbx-images/<image_name>:<sha>`
+Image lands at: `<account>.dkr.ecr.us-east-1.amazonaws.com/sbx-images:<image_name>-<sha>`
+
+Single-ECR-repo convention (HARD RULE). Per-app discrimination is in the tag prefix, not in separate ECR repos.
 
 ArgoCD Image Updater (running in EKS) picks up the new tag within ~2 min and commits the bump to the gitops repo. ArgoCD then syncs and rolls the pods.
 
