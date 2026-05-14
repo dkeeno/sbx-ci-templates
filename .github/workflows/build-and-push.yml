@@ -1,0 +1,176 @@
+# =============================================================================
+# build-and-push.yml — reusable Docker-build + ECR-push workflow for sbx apps
+# =============================================================================
+#
+# How callers use it (GitHub Actions equivalent of GitLab's `extends:`):
+#
+#   jobs:
+#     build:
+#       uses: dkeeno/sbx-ci-templates/.github/workflows/build-and-push.yml@v1.0.0
+#       with:
+#         image_name: online-shop
+#       secrets:
+#         aws_role_arn: ${{ secrets.AWS_ROLE_ARN }}
+#
+# Pin by tag (`@v1.0.0`), NEVER `@main` — caller must opt in to template
+# changes by bumping the tag. Same lesson as the GitLab `ref: vX.Y.Z` rule.
+#
+# The workflow has TWO modes, branched on github.event_name:
+#
+#   pull_request → BUILD ONLY
+#     - No AWS auth (OIDC step skipped)
+#     - docker buildx build (validates Dockerfile + compile)
+#     - NO push to ECR — image stays in the runner's local layer cache,
+#       discarded when the runner shuts down
+#
+#   push to main → BUILD + PUSH
+#     - aws-actions/configure-aws-credentials assumes the IAM role via OIDC
+#     - aws-actions/amazon-ecr-login authenticates docker to ECR
+#     - docker buildx build + push
+#     - Two tags pushed: <SHORT_SHA> + latest
+#
+# REQUIRED INPUTS:
+#   image_name — ECR namespace/image, e.g. "online-shop". The full image
+#     URL becomes <REGISTRY>/sbx-images/<image_name>:<tag>. Where REGISTRY
+#     is auto-derived from the amazon-ecr-login action's output (the
+#     account-prefixed dkr.ecr.<region> URL).
+#
+# REQUIRED SECRETS (passed by caller):
+#   aws_role_arn — IAM role ARN to assume via OIDC. E.g.
+#     arn:aws:iam::784916389752:role/sbx-github-actions
+#
+# CONVENTIONS this template enforces — DO NOT remove in callers:
+#
+#   - permissions.id-token: write at the JOB level — required to mint the
+#     OIDC token sent to AWS STS for AssumeRoleWithWebIdentity. Cannot be
+#     declared at workflow level only; must be on the job.
+#   - aws-region hardcoded to us-east-1. Single-region project; if that
+#     ever changes, update the input default in this file ONCE.
+#   - concurrency group keyed on repo+image — like GitLab's resource_group.
+#     Two pushes to the same app's main serialize; different apps don't
+#     block each other.
+#   - cache-from/to type=gha — uses GitHub Actions cache for Docker
+#     layer reuse. Free, ~10 GB per repo, automatic eviction.
+#   - The Dockerfile FROM lines in calling apps must use docker.io / ecr-
+#     public.amazonaws.com directly (not the project's private ECR pull-
+#     through cache) because dind on the runner doesn't have ECR auth
+#     before the Login step.
+
+name: build-and-push (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      image_name:
+        description: ECR namespace/image — full path becomes <registry>/sbx-images/<image_name>
+        required: true
+        type: string
+      aws_region:
+        description: AWS region for ECR. Single-region project; default is correct.
+        default: us-east-1
+        type: string
+      dockerfile:
+        description: Path to Dockerfile, relative to repo root.
+        default: Dockerfile
+        type: string
+      context:
+        description: Docker build context, relative to repo root.
+        default: .
+        type: string
+    secrets:
+      aws_role_arn:
+        description: IAM role ARN to assume via OIDC. Caller passes from its repo secret.
+        required: true
+
+jobs:
+  build-and-push:
+    name: build-and-push
+    runs-on: ubuntu-latest
+
+    # Job-level permissions — REQUIRED for OIDC. The caller workflow inherits
+    # these implicitly when it `uses:` this reusable. id-token:write is the
+    # one that mints the JWT sent to AWS STS.
+    permissions:
+      contents: read
+      id-token: write
+
+    # Serialize per repo + image. Two PR pushes to online-shop → second waits
+    # for first. online-shop and art-gallery → run in parallel (different keys).
+    # cancel-in-progress=false — never kill a partially-pushed image.
+    concurrency:
+      group: build-${{ github.repository }}-${{ inputs.image_name }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # OIDC + ECR auth — only when we'll actually push. Skipping on PR
+      # saves ~5s and keeps PR pipelines fully local-only (no AWS API calls).
+      - name: Configure AWS credentials via OIDC
+        if: github.event_name != 'pull_request'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+          role-session-name: gha-${{ github.event.repository.name }}-${{ github.run_id }}
+
+      - name: Login to Amazon ECR
+        if: github.event_name != 'pull_request'
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Compute tags + push flag in one step — keeps the build step's `with:`
+      # block simple and the conditional logic in one place.
+      - name: Compute tags
+        id: tags
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_NAME: ${{ inputs.image_name }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:8}"
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            # PR build — local tag only, won't be pushed
+            echo "tags=local/${IMAGE_NAME}:${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          else
+            # Main build — both <sha> and :latest go to ECR
+            FULL_REPO="${ECR_REGISTRY}/sbx-images/${IMAGE_NAME}"
+            {
+              printf 'tags=%s:%s,%s:latest\n' "$FULL_REPO" "$SHORT_SHA" "$FULL_REPO"
+              printf 'push=true\n'
+              printf 'short_sha=%s\n' "$SHORT_SHA"
+              printf 'image_url=%s:%s\n' "$FULL_REPO" "$SHORT_SHA"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build (and push if main)
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          push: ${{ steps.tags.outputs.push }}
+          tags: ${{ steps.tags.outputs.tags }}
+          # GHA layer cache — free, repo-scoped, ~10 GB cap, auto-evicted.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        env:
+          PUSHED: ${{ steps.tags.outputs.push }}
+          IMAGE_URL: ${{ steps.tags.outputs.image_url }}
+        run: |
+          {
+            echo "## build-and-push summary"
+            echo ""
+            if [[ "$PUSHED" == "true" ]]; then
+              echo "- **PUSHED** \`$IMAGE_URL\`"
+              echo "- Image Updater will detect this tag within ~2 min and bump the gitops repo."
+            else
+              echo "- **PR build only** — image NOT pushed to ECR."
+              echo "- Image Updater will not see this commit. Merge to main to deploy."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

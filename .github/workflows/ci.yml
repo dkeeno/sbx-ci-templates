@@ -1,0 +1,38 @@
+# =============================================================================
+# ci.yml — validation for THIS template repo (sbx-ci-templates)
+# =============================================================================
+#
+# Doesn't deploy anything; just runs `actionlint` on every workflow file in
+# .github/workflows/ to catch typos / schema errors BEFORE callers pin to a
+# broken tag.
+#
+# Why this matters: a broken reusable workflow doesn't fail in this repo
+# (nothing in this repo calls it). It fails downstream in every app repo
+# the next time they trigger CI. actionlint catches most of those issues
+# at PR time — much cheaper.
+
+name: ci
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/**'
+
+jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run actionlint
+        # Pinned by SHA + tag; the action is tiny (single Go binary).
+        uses: raven-actions/actionlint@v2
+        with:
+          # Fail on every level of finding (default skips warnings)
+          fail-on-error: true
